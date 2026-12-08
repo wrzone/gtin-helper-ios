@@ -92,6 +92,8 @@ class MainViewController: UIViewController {
         webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         webView.navigationDelegate = self
         webView.uiDelegate = self
+        // Нативный предпросмотр ссылки по долгому тапу мешает нашему меню.
+        webView.allowsLinkPreview = false
         webView.customUserAgent = "Mozilla/5.0 (Windows NT 11.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         webView.load(URLRequest(url: URL(string: url) ?? URL(string: MainViewController.defaultStartURL)!))
         return webView
@@ -260,6 +262,11 @@ class MainViewController: UIViewController {
           if (window.__gtinContextMenuActive) return;
           window.__gtinContextMenuActive = true;
           if (!window.__gtinBackgroundLinks) window.__gtinBackgroundLinks = new Set();
+          // Нативный callout/предпросмотр по долгому тапу отключён в приложении;
+          // на всякий случай гасим и CSS-touch-callout у ссылок.
+          const style = document.createElement('style');
+          style.textContent = 'a, a * { -webkit-touch-callout: none; }';
+          (document.head || document.documentElement).appendChild(style);
           window.__gtinApplyBackgroundMarks = function() {
             if (!window.__gtinBackgroundLinks || window.__gtinBackgroundLinks.size === 0) return;
             document.querySelectorAll('a[href]').forEach(a => {
@@ -280,14 +287,58 @@ class MainViewController: UIViewController {
               a.style.outline = '';
             });
           };
+          function fireLongPress(a) {
+            // Подавляем один следующий клик, чтобы отпускание пальца
+            // после долгого тапа не увело по ссылке.
+            const cancel = function(e) {
+              e.preventDefault();
+              e.stopPropagation();
+            };
+            a.addEventListener('click', cancel, true);
+            setTimeout(function() { a.removeEventListener('click', cancel, true); }, 1000);
+            window.webkit.messageHandlers.linkLongPress.postMessage(a.href);
+          }
+          // Десктопный контекст-меню (мышь / trackpad).
           document.addEventListener('contextmenu', function(e) {
             let a = e.target.closest('a[href]');
             if (!a) return;
             e.preventDefault();
             e.stopPropagation();
-            window.webkit.messageHandlers.linkLongPress.postMessage(a.href);
+            fireLongPress(a);
             return false;
           }, true);
+          // Тач: contextmenu на iOS не генерируется — детектим долгий тап сами.
+          let timer = null, link = null, startX = 0, startY = 0;
+          document.addEventListener('touchstart', function(e) {
+            const a = e.target.closest('a[href]');
+            if (!a || !e.touches.length) return;
+            link = a;
+            const t = e.touches[0];
+            startX = t.clientX; startY = t.clientY;
+            timer = setTimeout(function() {
+              timer = null;
+              fireLongPress(link);
+              link = null;
+            }, 500);
+          }, {passive: true});
+          document.addEventListener('touchmove', function(e) {
+            if (!timer || !e.touches.length) return;
+            const t = e.touches[0];
+            if (Math.hypot(t.clientX - startX, t.clientY - startY) > 10) {
+              clearTimeout(timer);
+              timer = null;
+              link = null;
+            }
+          }, {passive: true});
+          ['touchend', 'touchcancel'].forEach(function(ev) {
+            document.addEventListener(ev, function() {
+              if (timer) {
+                clearTimeout(timer);
+                timer = null;
+                link = null;
+              }
+            }, {passive: true});
+          });
         })();
         """
     }
