@@ -288,13 +288,20 @@ class MainViewController: UIViewController {
               a.style.outline = '';
             });
           };
-          // Тап пользователя по любой ссылке: вместо перехода — фоновая вкладка.
-          // Программные клики (isTrusted=false, наша кнопка Отгрузка и fill) не
-          // перехватываются.
+          // Тап по ссылке документа отгрузки: вместо перехода — фоновая вкладка.
+          // Остальные ссылки работают обычно. Программные клики (isTrusted=false,
+          // кнопка Отгрузка и fill) не перехватываются.
+          let bgPattern = '/shipment/enrichment/';
+          try {
+            const s = JSON.parse(window.AndroidGtinHelper.getSettingsJson());
+            if (s.backgroundLinkPattern) bgPattern = s.backgroundLinkPattern;
+          } catch (e) {}
+          const bgRegex = new RegExp(bgPattern, 'i');
           document.addEventListener('click', function(e) {
             if (!e.isTrusted) return;
             const a = e.target.closest('a[href]');
             if (!a) return;
+            if (!bgRegex.test(a.href)) return;
             e.preventDefault();
             e.stopPropagation();
             window.__gtinMarkBackgroundLink(a.href);
@@ -541,7 +548,8 @@ class MainViewController: UIViewController {
             "saveButtonSelector": "button",
             "saveButtonText": "сохранить|сохр|save",
             "editButtonSelector": "button[data-test-id^=\"documentPosition_\"]",
-            "delayMs": 800
+            "delayMs": 800,
+            "backgroundLinkPattern": "/shipment/enrichment/"
         ]
         if let data = try? JSONSerialization.data(withJSONObject: settings) {
             defaults.set(String(data: data, encoding: .utf8), forKey: MainViewController.settingsKey)
