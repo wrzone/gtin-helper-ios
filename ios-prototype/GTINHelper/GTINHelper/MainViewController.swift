@@ -88,6 +88,7 @@ class MainViewController: UIViewController {
         config.userContentController.add(self, name: "toast")
         config.userContentController.add(self, name: "saveBase")
         config.userContentController.add(self, name: "linkLongPress")
+        config.userContentController.add(self, name: "openBackground")
         let webView = WKWebView(frame: view.bounds, configuration: config)
         webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         webView.navigationDelegate = self
@@ -262,10 +263,10 @@ class MainViewController: UIViewController {
           if (window.__gtinContextMenuActive) return;
           window.__gtinContextMenuActive = true;
           if (!window.__gtinBackgroundLinks) window.__gtinBackgroundLinks = new Set();
-          // Нативный callout/предпросмотр по долгому тапу отключён в приложении;
-          // на всякий случай гасим и CSS-touch-callout у ссылок.
+          // Нативный предпросмотр и выделение по долгому тапу отключены:
+          // тап по ссылке сразу открывает её в фоновой вкладке.
           const style = document.createElement('style');
-          style.textContent = 'a, a * { -webkit-touch-callout: none; }';
+          style.textContent = 'a, a * { -webkit-touch-callout: none; -webkit-user-select: none; }';
           (document.head || document.documentElement).appendChild(style);
           window.__gtinApplyBackgroundMarks = function() {
             if (!window.__gtinBackgroundLinks || window.__gtinBackgroundLinks.size === 0) return;
@@ -287,58 +288,47 @@ class MainViewController: UIViewController {
               a.style.outline = '';
             });
           };
-          function fireLongPress(a) {
-            // Подавляем один следующий клик, чтобы отпускание пальца
-            // после долгого тапа не увело по ссылке.
-            const cancel = function(e) {
-              e.preventDefault();
-              e.stopPropagation();
-            };
-            a.addEventListener('click', cancel, true);
-            setTimeout(function() { a.removeEventListener('click', cancel, true); }, 1000);
-            window.webkit.messageHandlers.linkLongPress.postMessage(a.href);
-          }
-          // Десктопный контекст-меню (мышь / trackpad).
-          document.addEventListener('contextmenu', function(e) {
-            let a = e.target.closest('a[href]');
+          // Тап пользователя по любой ссылке: вместо перехода — фоновая вкладка.
+          // Программные клики (isTrusted=false, наша кнопка Отгрузка и fill) не
+          // перехватываются.
+          document.addEventListener('click', function(e) {
+            if (!e.isTrusted) return;
+            const a = e.target.closest('a[href]');
             if (!a) return;
             e.preventDefault();
             e.stopPropagation();
-            fireLongPress(a);
-            return false;
+            window.__gtinMarkBackgroundLink(a.href);
+            window.webkit.messageHandlers.openBackground.postMessage(a.href);
           }, true);
-          // Тач: contextmenu на iOS не генерируется — детектим долгий тап сами.
-          let timer = null, link = null, startX = 0, startY = 0;
-          document.addEventListener('touchstart', function(e) {
-            const a = e.target.closest('a[href]');
-            if (!a || !e.touches.length) return;
-            link = a;
-            const t = e.touches[0];
-            startX = t.clientX; startY = t.clientY;
-            timer = setTimeout(function() {
-              timer = null;
-              fireLongPress(link);
-              link = null;
-            }, 500);
-          }, {passive: true});
-          document.addEventListener('touchmove', function(e) {
-            if (!timer || !e.touches.length) return;
-            const t = e.touches[0];
-            if (Math.hypot(t.clientX - startX, t.clientY - startY) > 10) {
-              clearTimeout(timer);
-              timer = null;
-              link = null;
-            }
-          }, {passive: true});
-          ['touchend', 'touchcancel'].forEach(function(ev) {
-            document.addEventListener(ev, function() {
-              if (timer) {
-                clearTimeout(timer);
-                timer = null;
-                link = null;
-              }
-            }, {passive: true});
-          });
+        })();
+        """
+    }
+
+    /// Автовыбор «По объемно-сортовому учету» и кнопка «Далее» на экране
+    /// выбора способа наполнения документа.
+    private func enrichmentPickerScript() -> String {
+        return """
+        (function() {
+          if (window.__gtinEnrichmentPickerActive) return;
+          window.__gtinEnrichmentPickerActive = true;
+          let busy = false;
+          setInterval(function() {
+            const pickers = document.querySelectorAll('[data-test-id^="enrichmentSourcePicker_"]');
+            if (!pickers.length) { busy = false; return; }
+            if (busy) return;
+            let card = null;
+            pickers.forEach(function(el) {
+              if (!card && /объемно-сортов/i.test(el.textContent)) card = el;
+            });
+            if (!card) return;
+            busy = true;
+            card.click();
+            setTimeout(function() {
+              const next = Array.from(document.querySelectorAll('button'))
+                .find(function(b) { return /^\\s*Далее\\s*$/i.test(b.textContent); });
+              if (next) next.click();
+            }, 400);
+          }, 700);
         })();
         """
     }
@@ -348,6 +338,7 @@ class MainViewController: UIViewController {
         injectBundleScript("page", in: webView)
         injectBundleScript("android_page_bridge", in: webView)
         webView.evaluateJavaScript(contextMenuScript())
+        webView.evaluateJavaScript(enrichmentPickerScript())
         let viewportJS = """
         (function() {
           var meta = document.querySelector('meta[name="viewport"]');
@@ -651,6 +642,10 @@ extension MainViewController: WKNavigationDelegate, WKUIDelegate, WKScriptMessag
         case "linkLongPress":
             guard let href = message.body as? String else { return }
             showLinkMenu(href, in: message.webView)
+        case "openBackground":
+            guard let href = message.body as? String else { return }
+            addTab(url: href, switchTo: false)
+            toast("Открыто в фоновой вкладке")
         default:
             break
         }
