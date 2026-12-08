@@ -1,0 +1,642 @@
+import UIKit
+import WebKit
+import UniformTypeIdentifiers
+
+/// Главный экран: вкладки с WKWebView, мост window.AndroidGtinHelper,
+/// заполнение GTIN, импорт/экспорт базы. Порт Android-версии.
+class MainViewController: UIViewController {
+
+    static let baseKey = "gtin_base"
+    static let settingsKey = "dev_settings"
+    static let defaultStartURL = "https://mk.kontur.ru/"
+
+    private let defaults = UserDefaults.standard
+    private var tabs: [WKWebView] = []
+    private var currentIndex = 0
+    private var counterButton: UIButton!
+    private var fillButton: UIButton!
+    private var autofillRunning = false
+
+    // MARK: - Lifecycle
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        title = "GTIN Helper"
+        ensureBaseLoaded()
+        ensureDefaultSettings()
+        setupNavigationItems()
+        setupFillButton()
+        addTab(url: currentSettings()["startUrl"] as? String ?? MainViewController.defaultStartURL, switchTo: true)
+    }
+
+    private func setupNavigationItems() {
+        let newTab = UIBarButtonItem(barButtonSystemItem: .add, target: self, action: #selector(promptNewTab))
+        let prev = UIBarButtonItem(image: UIImage(systemName: "chevron.left"), style: .plain,
+                                   target: self, action: #selector(prevTab))
+        let next = UIBarButtonItem(image: UIImage(systemName: "chevron.right"), style: .plain,
+                                   target: self, action: #selector(nextTab))
+        let shipment = UIBarButtonItem(title: "🚚", style: .plain, target: self, action: #selector(openShipment))
+        navigationItem.leftBarButtonItems = [newTab, prev, next, shipment]
+
+        let menu = UIMenu(children: [
+            UIAction(title: "Обновить") { [weak self] _ in self?.currentWebView?.reload() },
+            UIAction(title: "Автозаполнение фоновых") { [weak self] _ in self?.runAutoFillBackground() },
+            UIAction(title: "Импорт базы") { [weak self] _ in self?.promptImportBase() },
+            UIAction(title: "Поделиться базой") { [weak self] _ in self?.shareBase() },
+            UIAction(title: "Дев. настройки") { [weak self] _ in self?.openSettings() },
+            UIAction(title: "Очистить помощника") { [weak self] _ in self?.clearHelperMarks() }
+        ])
+        let menuButton = UIBarButtonItem(image: UIImage(systemName: "ellipsis.circle"),
+                                         menu: menu)
+        navigationItem.rightBarButtonItem = menuButton
+
+        counterButton = UIButton(type: .system)
+        counterButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .medium)
+        counterButton.addTarget(self, action: #selector(showBackgroundTabs), for: .touchUpInside)
+        navigationItem.titleView = counterButton
+        updateCounter()
+    }
+
+    private func setupFillButton() {
+        fillButton = UIButton(type: .system)
+        fillButton.setTitle("Заполнить", for: .normal)
+        fillButton.setTitleColor(.white, for: .normal)
+        fillButton.backgroundColor = .systemBlue
+        fillButton.layer.cornerRadius = 26
+        fillButton.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
+        fillButton.contentEdgeInsets = UIEdgeInsets(top: 0, left: 20, bottom: 0, right: 20)
+        fillButton.translatesAutoresizingMaskIntoConstraints = false
+        fillButton.addTarget(self, action: #selector(runFill), for: .touchUpInside)
+        view.addSubview(fillButton)
+        NSLayoutConstraint.activate([
+            fillButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+            fillButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -16),
+            fillButton.heightAnchor.constraint(equalToConstant: 52)
+        ])
+    }
+
+    // MARK: - Tabs
+
+    private var currentWebView: WKWebView? {
+        guard tabs.indices.contains(currentIndex) else { return nil }
+        return tabs[currentIndex]
+    }
+
+    private func makeWebView(url: String) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.userContentController.add(self, name: "toast")
+        config.userContentController.add(self, name: "saveBase")
+        config.userContentController.add(self, name: "linkLongPress")
+        let webView = WKWebView(frame: view.bounds, configuration: config)
+        webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+        webView.customUserAgent = "Mozilla/5.0 (Windows NT 11.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        webView.load(URLRequest(url: URL(string: url) ?? URL(string: MainViewController.defaultStartURL)!))
+        return webView
+    }
+
+    private func addTab(url: String, switchTo: Bool) {
+        let webView = makeWebView(url: url)
+        view.insertSubview(webView, belowSubview: fillButton)
+        tabs.append(webView)
+        if switchTo { switchToTab(tabs.count - 1) }
+        updateCounter()
+    }
+
+    private func switchToTab(_ index: Int) {
+        guard tabs.indices.contains(index) else { return }
+        currentIndex = index
+        for (i, tab) in tabs.enumerated() { tab.isHidden = (i != index) }
+        updateCounter()
+    }
+
+    private func closeTab(at index: Int) {
+        guard tabs.count > 1, tabs.indices.contains(index) else { return }
+        let webView = tabs.remove(at: index)
+        webView.removeFromSuperview()
+        if currentIndex >= tabs.count { currentIndex = tabs.count - 1 }
+        if index < currentIndex { currentIndex -= 1 }
+        switchToTab(currentIndex)
+    }
+
+    @objc private func prevTab() {
+        guard tabs.count > 1 else { return }
+        switchToTab(currentIndex == 0 ? tabs.count - 1 : currentIndex - 1)
+    }
+
+    @objc private func nextTab() {
+        guard tabs.count > 1 else { return }
+        switchToTab(currentIndex == tabs.count - 1 ? 0 : currentIndex + 1)
+    }
+
+    private func updateCounter() {
+        let background = max(0, tabs.count - 1)
+        counterButton?.setTitle("\(background) фоновых", for: .normal)
+    }
+
+    @objc private func promptNewTab() {
+        let alert = UIAlertController(title: "Новая вкладка", message: nil, preferredStyle: .alert)
+        alert.addTextField { tf in
+            tf.placeholder = "https://…"
+            tf.text = self.currentSettings()["startUrl"] as? String ?? MainViewController.defaultStartURL
+        }
+        alert.addAction(UIAlertAction(title: "Открыть", style: .default) { [weak self] _ in
+            guard let self = self else { return }
+            var url = alert.textFields?.first?.text?.trimmingCharacters(in: .whitespaces) ?? ""
+            if url.isEmpty { url = MainViewController.defaultStartURL }
+            if !url.lowercased().hasPrefix("http") { url = "https://" + url }
+            self.addTab(url: url, switchTo: true)
+        })
+        alert.addAction(UIAlertAction(title: "Отмена", style: .cancel))
+        present(alert, animated: true)
+    }
+
+    @objc private func showBackgroundTabs() {
+        guard tabs.count > 1 else { toast("Нет фоновых вкладок"); return }
+        let alert = UIAlertController(title: "Фоновые вкладки", message: nil, preferredStyle: .actionSheet)
+        for i in 1..<tabs.count {
+            let title = "Вкладка \(i): \(tabs[i].url?.absoluteString ?? "")"
+            alert.addAction(UIAlertAction(title: String(title.prefix(80)), style: .default) { [weak self] _ in
+                self?.switchToTab(i)
+            })
+        }
+        alert.addAction(UIAlertAction(title: "Закрыть все", style: .destructive) { [weak self] _ in
+            guard let self = self else { return }
+            while self.tabs.count > 1 { self.closeTab(at: self.tabs.count - 1) }
+        })
+        alert.addAction(UIAlertAction(title: "Отмена", style: .cancel))
+        present(alert, animated: true)
+    }
+
+    // MARK: - Заполнение
+
+    @objc private func runFill() {
+        currentWebView?.evaluateJavaScript(
+            "if (window.gtinAndroidFill) { window.gtinAndroidFill(); } else { console.log('gtinAndroidFill not found'); }")
+    }
+
+    private func runAutoFillBackground() {
+        guard tabs.count > 1, !autofillRunning else {
+            if tabs.count <= 1 { toast("Нет фоновых вкладок") }
+            return
+        }
+        autofillRunning = true
+        let targets = tabs.indices.filter { $0 != currentIndex }
+        autoFillStep(Array(targets), step: 0)
+    }
+
+    private func autoFillStep(_ targets: [Int], step: Int) {
+        guard step < targets.count else {
+            autofillRunning = false
+            toast("Автозаполнение фоновых вкладок завершено")
+            return
+        }
+        switchToTab(targets[step])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            self?.runFill()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
+                self?.autoFillStep(targets, step: step + 1)
+            }
+        }
+    }
+
+    @objc private func openShipment() {
+        let js = """
+        (function() {
+          let link = document.querySelector('a[href*="/warehouses/"][href*="/shipment/"]');
+          if (!link) link = document.querySelector('[data-navigation-id="shipment"] a');
+          if (!link) {
+            const all = Array.from(document.querySelectorAll('a'));
+            link = all.find(a => /Отгрузк[аи]/i.test(a.textContent.trim()));
+          }
+          if (link) { link.click(); return 'clicked'; }
+          return 'not found';
+        })();
+        """
+        currentWebView?.evaluateJavaScript(js) { [weak self] result, _ in
+            if let value = result as? String, value == "not found" {
+                self?.toast("Кнопка Отгрузка не найдена")
+            }
+        }
+    }
+
+    // MARK: - Мост (window.AndroidGtinHelper)
+
+    private func bridgeShim() -> String {
+        let base = defaults.string(forKey: MainViewController.baseKey) ?? "{}"
+        let settings = defaults.string(forKey: MainViewController.settingsKey) ?? "{}"
+        return """
+        window.AndroidGtinHelper = {
+          getBaseJson: function() { return \(quoteJS(base)); },
+          getSettingsJson: function() { return \(quoteJS(settings)); },
+          toast: function(m) { window.webkit.messageHandlers.toast.postMessage(String(m)); },
+          log: function(m) { console.log('[GTIN iOS] ' + m); },
+          findGtin: function() { return ''; },
+          saveBase: function(j) { window.webkit.messageHandlers.saveBase.postMessage(String(j)); }
+        };
+        """
+    }
+
+    private func quoteJS(_ s: String) -> String {
+        var out = "\""
+        for ch in s {
+            switch ch {
+            case "\\": out += "\\\\"
+            case "\"": out += "\\\""
+            case "\n": out += "\\n"
+            case "\r": out += "\\r"
+            case "\t": out += "\\t"
+            default: out.append(ch)
+            }
+        }
+        return out + "\""
+    }
+
+    private func contextMenuScript() -> String {
+        return """
+        (function() {
+          if (window.__gtinContextMenuActive) return;
+          window.__gtinContextMenuActive = true;
+          if (!window.__gtinBackgroundLinks) window.__gtinBackgroundLinks = new Set();
+          window.__gtinApplyBackgroundMarks = function() {
+            if (!window.__gtinBackgroundLinks || window.__gtinBackgroundLinks.size === 0) return;
+            document.querySelectorAll('a[href]').forEach(a => {
+              if (window.__gtinBackgroundLinks.has(a.href)) {
+                a.style.backgroundColor = '#90ee90';
+                a.style.outline = '2px solid #228b22';
+              }
+            });
+          };
+          window.__gtinMarkBackgroundLink = function(href) {
+            window.__gtinBackgroundLinks.add(href);
+            window.__gtinApplyBackgroundMarks();
+          };
+          window.__gtinClearBackgroundMarks = function() {
+            if (window.__gtinBackgroundLinks) window.__gtinBackgroundLinks.clear();
+            document.querySelectorAll('a[href]').forEach(a => {
+              a.style.backgroundColor = '';
+              a.style.outline = '';
+            });
+          };
+          document.addEventListener('contextmenu', function(e) {
+            let a = e.target.closest('a[href]');
+            if (!a) return;
+            e.preventDefault();
+            e.stopPropagation();
+            window.webkit.messageHandlers.linkLongPress.postMessage(a.href);
+            return false;
+          }, true);
+        })();
+        """
+    }
+
+    private func injectHelperScripts(in webView: WKWebView) {
+        webView.evaluateJavaScript(bridgeShim())
+        injectBundleScript("page", in: webView)
+        injectBundleScript("android_page_bridge", in: webView)
+        webView.evaluateJavaScript(contextMenuScript())
+        let viewportJS = """
+        (function() {
+          var meta = document.querySelector('meta[name="viewport"]');
+          if (!meta) { meta = document.createElement('meta'); meta.name = 'viewport'; document.head.appendChild(meta); }
+          meta.content = 'width=1280, minimum-scale=0.25, maximum-scale=3.0, user-scalable=yes';
+          window.scrollTo(0, 0);
+        })();
+        """
+        webView.evaluateJavaScript(viewportJS)
+        webView.evaluateJavaScript(
+            "if (window.__gtinApplyBackgroundMarks) window.__gtinApplyBackgroundMarks();")
+    }
+
+    private func injectBundleScript(_ name: String, in webView: WKWebView) {
+        guard let url = Bundle.main.url(forResource: name, withExtension: "js"),
+              let script = try? String(contentsOf: url, encoding: .utf8) else {
+            toast("Не найден \(name).js в бандле")
+            return
+        }
+        webView.evaluateJavaScript(script)
+    }
+
+    // MARK: - Импорт базы
+
+    private func promptImportBase() {
+        let alert = UIAlertController(title: "Импорт базы", message: nil, preferredStyle: .actionSheet)
+        alert.addAction(UIAlertAction(title: "Из файла (проводник)", style: .default) { [weak self] _ in
+            let picker = UIDocumentPickerViewController(forOpeningContentTypes: [UTType.json, UTType.text, UTType.data])
+            picker.delegate = self
+            self?.present(picker, animated: true)
+        })
+        alert.addAction(UIAlertAction(title: "По ссылке Google Docs", style: .default) { [weak self] _ in
+            self?.promptImportURL()
+        })
+        alert.addAction(UIAlertAction(title: "Отмена", style: .cancel))
+        present(alert, animated: true)
+    }
+
+    private func promptImportURL() {
+        let alert = UIAlertController(title: "Импорт базы по ссылке",
+                                      message: "Вставьте открытую ссылку на документ Google Docs.",
+                                      preferredStyle: .alert)
+        alert.addTextField { $0.placeholder = "https://docs.google.com/document/d/…" }
+        alert.addAction(UIAlertAction(title: "Импортировать", style: .default) { [weak self] _ in
+            guard let url = alert.textFields?.first?.text?.trimmingCharacters(in: .whitespaces),
+                  !url.isEmpty else { return }
+            self?.downloadAndImport(url)
+        })
+        alert.addAction(UIAlertAction(title: "Отмена", style: .cancel))
+        present(alert, animated: true)
+    }
+
+    private func downloadAndImport(_ rawURL: String) {
+        let urlString = convertGoogleDocsURL(rawURL)
+        toast("Загружаю базу по ссылке…")
+        guard let url = URL(string: urlString) else { toast("Некорректная ссылка"); return }
+        URLSession.shared.dataTask(with: url) { [weak self] data, response, error in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if let error = error { self.toast("Ошибка загрузки: \(error.localizedDescription)"); return }
+                let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                guard (200..<400).contains(code), let data = data,
+                      let text = String(data: data, encoding: .utf8) else {
+                    self.toast("Ошибка загрузки: HTTP \(code)")
+                    return
+                }
+                do {
+                    let base = try self.parseImportedBaseText(text)
+                    try self.applyImportedBase(base)
+                } catch {
+                    self.toast("Ошибка импорта: \(error.localizedDescription)")
+                }
+            }
+        }.resume()
+    }
+
+    private func convertGoogleDocsURL(_ url: String) -> String {
+        if let range = url.range(of: "docs\\.google\\.com/document/d/([a-zA-Z0-9_-]+)",
+                                 options: .regularExpression) {
+            let id = String(url[range]).components(separatedBy: "/d/").last ?? ""
+            if id != "e" && !id.isEmpty {
+                return "https://docs.google.com/document/d/\(id)/export?format=txt"
+            }
+        }
+        if url.contains("docs.google.com/spreadsheets/d/") && !url.contains("/export?"),
+           let range = url.range(of: "spreadsheets/d/([a-zA-Z0-9_-]+)", options: .regularExpression) {
+            let id = String(url[range]).components(separatedBy: "/d/").last ?? ""
+            return "https://docs.google.com/spreadsheets/d/\(id)/export?format=csv"
+        }
+        return url
+    }
+
+    private func parseImportedBaseText(_ text: String) throws -> [String: [String: Any]] {
+        if let brace = text.firstIndex(of: "{") {
+            let json = String(text[brace...])
+            if let obj = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] {
+                if let base = obj["base"] as? [String: [String: Any]] { return base }
+                if obj["library"] != nil, let base = importBaseFromSettings(obj), !base.isEmpty { return base }
+                if let base = obj as? [String: [String: Any]] { return base }
+            }
+        }
+        return parseCSVBase(text)
+    }
+
+    private func parseCSVBase(_ text: String) -> [String: [String: Any]] {
+        var base: [String: [String: Any]] = [:]
+        for line in text.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            let parts: [String]
+            if trimmed.contains(";") { parts = trimmed.components(separatedBy: ";") }
+            else if trimmed.contains("\t") { parts = trimmed.components(separatedBy: "\t") }
+            else if trimmed.contains(",") { parts = trimmed.components(separatedBy: ",") }
+            else { continue }
+            guard parts.count >= 2 else { continue }
+            let name = parts[0].trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
+            let gtin = parts[1].trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
+            var multiplier = 1
+            if parts.count > 2, let m = Int(parts[2].trimmingCharacters(in: CharacterSet(charactersIn: "\" "))) {
+                multiplier = m
+            }
+            let key = MainViewController.normalizeName(name)
+            guard !key.isEmpty, !gtin.isEmpty else { continue }
+            base[key] = ["gtin": gtin, "multiplier": multiplier]
+        }
+        return base
+    }
+
+    private func applyImportedBase(_ base: [String: [String: Any]]) throws {
+        guard !base.isEmpty else { toast("В файле не найдено записей базы"); return }
+        for (key, item) in base {
+            guard let gtin = item["gtin"] as? String, !gtin.isEmpty else {
+                throw NSError(domain: "GTINHelper", code: 1,
+                              userInfo: [NSLocalizedDescriptionKey: "Некорректная запись: \(key)"])
+            }
+        }
+        let data = try JSONSerialization.data(withJSONObject: base)
+        defaults.set(String(data: data, encoding: .utf8), forKey: MainViewController.baseKey)
+        // Обновляем мост во всех открытых вкладках.
+        for tab in tabs { tab.evaluateJavaScript(bridgeShim()) }
+        toast("Импортировано записей: \(base.count)")
+    }
+
+    // MARK: - Экспорт базы
+
+    private func shareBase() {
+        let base = defaults.string(forKey: MainViewController.baseKey) ?? "{}"
+        let settings = defaults.string(forKey: MainViewController.settingsKey) ?? "{}"
+        var payload: [String: Any] = ["library": ["tables": []]]
+        if let s = try? JSONSerialization.jsonObject(with: Data(settings.utf8)) { payload["settings"] = s }
+        if let b = try? JSONSerialization.jsonObject(with: Data(base.utf8)) { payload["base"] = b }
+        let data = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data()
+        let text = "GTIN Helper\nБаза данных:\n" + (String(data: data, encoding: .utf8) ?? "{}")
+        let activity = UIActivityViewController(activityItems: [text], applicationActivities: nil)
+        present(activity, animated: true)
+    }
+
+    private func openSettings() {
+        navigationController?.pushViewController(SettingsViewController(), animated: true)
+    }
+
+    private func clearHelperMarks() {
+        for tab in tabs {
+            tab.evaluateJavaScript(
+                "if (window.__gtinClearBackgroundMarks) window.__gtinClearBackgroundMarks();")
+        }
+        toast("Пометки помощника очищены")
+    }
+
+    // MARK: - База и настройки
+
+    private func ensureBaseLoaded() {
+        guard defaults.string(forKey: MainViewController.baseKey) == nil else { return }
+        if let url = Bundle.main.url(forResource: "gtin-settings-2026-12-04", withExtension: "json"),
+           let data = try? Data(contentsOf: url),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let base = importBaseFromSettings(obj), !base.isEmpty,
+           let json = try? JSONSerialization.data(withJSONObject: base) {
+            defaults.set(String(data: json, encoding: .utf8), forKey: MainViewController.baseKey)
+            return
+        }
+        let demo: [String: [String: Any]] = [
+            "nice парфюм для дома black pepper 0.3л": ["gtin": "04620219555861", "multiplier": 1],
+            "septivit special гель для стирки santal sage 1л": ["gtin": "04620219551023", "multiplier": 1]
+        ]
+        if let json = try? JSONSerialization.data(withJSONObject: demo) {
+            defaults.set(String(data: json, encoding: .utf8), forKey: MainViewController.baseKey)
+        }
+    }
+
+    private func ensureDefaultSettings() {
+        guard defaults.string(forKey: MainViewController.settingsKey) == nil else { return }
+        let settings: [String: Any] = [
+            "startUrl": MainViewController.defaultStartURL,
+            "rowSelector": "button[data-test-id^=\"documentPosition_\"]",
+            "nameSelector": "[data-test-id=\"productName\"]",
+            "qtySelector": "[data-test-id=\"quantityGoods\"]",
+            "gtinInputSelector": "input[inputmode=\"numeric\"][type=\"text\"]",
+            "qtyInputSelector": "input[inputmode=\"decimal\"][type=\"text\"][placeholder=\"0\"]",
+            "saveButtonSelector": "button",
+            "saveButtonText": "сохранить|сохр|save",
+            "editButtonSelector": "button[data-test-id^=\"documentPosition_\"]",
+            "delayMs": 800
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: settings) {
+            defaults.set(String(data: data, encoding: .utf8), forKey: MainViewController.settingsKey)
+        }
+    }
+
+    private func currentSettings() -> [String: Any] {
+        guard let raw = defaults.string(forKey: MainViewController.settingsKey),
+              let obj = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]
+        else { return [:] }
+        return obj
+    }
+
+    private func importBaseFromSettings(_ obj: [String: Any]) -> [String: [String: Any]]? {
+        guard let library = obj["library"] as? [String: Any],
+              let tables = library["tables"] as? [[String: Any]] else { return nil }
+        var base: [String: [String: Any]] = [:]
+        for table in tables {
+            if let enabled = table["enabled"] as? Bool, !enabled { continue }
+            guard let products = table["products"] as? [[Any]] else { continue }
+            for product in products {
+                guard product.count >= 2, let name = product[0] as? String else { continue }
+                var gtin = ""
+                if let arr = product[1] as? [String], let first = arr.first { gtin = first }
+                else if let s = product[1] as? String { gtin = s }
+                let multiplier = (product.count > 2 ? product[2] as? Int : nil) ?? 1
+                let key = MainViewController.normalizeName(name)
+                guard !key.isEmpty, !gtin.isEmpty else { continue }
+                base[key] = ["gtin": gtin, "multiplier": multiplier]
+            }
+        }
+        return base
+    }
+
+    static func normalizeName(_ name: String) -> String {
+        var result = name.lowercased()
+            .replacingOccurrences(of: "ё", with: "е")
+            .replacingOccurrences(of: "–", with: "-")
+            .replacingOccurrences(of: "—", with: "-")
+            .replacingOccurrences(of: ",", with: ".")
+        result = result.replacingOccurrences(of: "[^a-z0-9а-я\\s\\-.]", with: " ",
+                                             options: .regularExpression)
+        result = result.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+        return result.trimmingCharacters(in: .whitespaces)
+    }
+
+    // MARK: - Утилиты
+
+    private func toast(_ message: String) {
+        let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+        present(alert, animated: true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
+            alert.dismiss(animated: true)
+        }
+    }
+}
+
+// MARK: - WKNavigationDelegate / WKUIDelegate / WKScriptMessageHandler
+
+extension MainViewController: WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        injectHelperScripts(in: webView)
+    }
+
+    func webView(_ webView: WKWebView,
+                 runJavaScriptAlertPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping () -> Void) {
+        completionHandler()
+    }
+
+    func webView(_ webView: WKWebView,
+                 runJavaScriptConfirmPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping (Bool) -> Void) {
+        completionHandler(false)
+    }
+
+    func webView(_ webView: WKWebView,
+                 runJavaScriptTextInputPanelWithPrompt prompt: String,
+                 defaultText: String?,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping (String?) -> Void) {
+        completionHandler(nil)
+    }
+
+    func userContentController(_ userContentController: WKUserContentController,
+                               didReceive message: WKScriptMessage) {
+        switch message.name {
+        case "toast":
+            toast(String(describing: message.body))
+        case "saveBase":
+            if let json = message.body as? String,
+               (try? JSONSerialization.jsonObject(with: Data(json.utf8))) != nil {
+                defaults.set(json, forKey: MainViewController.baseKey)
+            }
+        case "linkLongPress":
+            guard let href = message.body as? String else { return }
+            showLinkMenu(href, in: message.webView)
+        default:
+            break
+        }
+    }
+
+    private func showLinkMenu(_ href: String, in webView: WKWebView?) {
+        let alert = UIAlertController(title: href, message: nil, preferredStyle: .actionSheet)
+        alert.addAction(UIAlertAction(title: "Открыть здесь", style: .default) { _ in
+            if let url = URL(string: href) { webView?.load(URLRequest(url: url)) }
+        })
+        alert.addAction(UIAlertAction(title: "Открыть в фоновой вкладке", style: .default) { [weak self] _ in
+            webView?.evaluateJavaScript(
+                "if (window.__gtinMarkBackgroundLink) window.__gtinMarkBackgroundLink(\(self?.quoteJS(href) ?? "\"\""));")
+            self?.addTab(url: href, switchTo: false)
+            self?.toast("Открыто в фоновой вкладке")
+        })
+        alert.addAction(UIAlertAction(title: "Скопировать ссылку", style: .default) { _ in
+            UIPasteboard.general.string = href
+        })
+        alert.addAction(UIAlertAction(title: "Отмена", style: .cancel))
+        present(alert, animated: true)
+    }
+}
+
+// MARK: - UIDocumentPickerDelegate
+
+extension MainViewController: UIDocumentPickerDelegate {
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        guard let url = urls.first else { return }
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        do {
+            let text = try String(contentsOf: url, encoding: .utf8)
+            let base = try parseImportedBaseText(text)
+            try applyImportedBase(base)
+        } catch {
+            toast("Ошибка импорта: \(error.localizedDescription)")
+        }
+    }
+}

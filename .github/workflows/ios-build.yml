@@ -1,0 +1,43 @@
+name: iOS build (unsigned IPA)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Xcode version
+        run: |
+          xcodebuild -version
+          ls /Applications | grep -i xcode || true
+
+      - name: Build unsigned app (iOS SDK)
+        run: |
+          cd ios-prototype/GTINHelper
+          xcodebuild \
+            -project GTINHelper.xcodeproj \
+            -scheme GTINHelper \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          APP="ios-prototype/GTINHelper/build/Build/Products/Release-iphoneos/GTINHelper.app"
+          test -d "$APP"
+          mkdir -p Payload
+          cp -r "$APP" Payload/
+          zip -r GTINHelper-unsigned.ipa Payload
+          rm -rf Payload
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GTINHelper-unsigned-ipa
+          path: GTINHelper-unsigned.ipa
