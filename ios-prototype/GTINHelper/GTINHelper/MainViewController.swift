@@ -27,7 +27,67 @@ class MainViewController: UIViewController {
         ensureDefaultSettings()
         setupNavigationItems()
         setupFillButton()
+        setupZoomControls()
         addTab(url: currentSettings()["startUrl"] as? String ?? MainViewController.defaultStartURL, switchTo: true)
+    }
+
+    // MARK: - Зум
+
+    private var zoomStack: UIStackView!
+
+    /// Плавающие кнопки масштаба в левом нижнем углу.
+    private func setupZoomControls() {
+        let zoomOut = makeZoomButton(title: "A−", action: #selector(zoomOut))
+        let zoomIn = makeZoomButton(title: "A+", action: #selector(zoomIn))
+        zoomStack = UIStackView(arrangedSubviews: [zoomOut, zoomIn])
+        zoomStack.axis = .horizontal
+        zoomStack.spacing = 10
+        zoomStack.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(zoomStack)
+        NSLayoutConstraint.activate([
+            zoomStack.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
+            zoomStack.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -16)
+        ])
+    }
+
+    private func makeZoomButton(title: String, action: Selector) -> UIButton {
+        let b = UIButton(type: .system)
+        b.setTitle(title, for: .normal)
+        b.setTitleColor(.white, for: .normal)
+        b.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.9)
+        b.layer.cornerRadius = 22
+        b.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
+        b.translatesAutoresizingMaskIntoConstraints = false
+        b.widthAnchor.constraint(equalToConstant: 44).isActive = true
+        b.heightAnchor.constraint(equalToConstant: 44).isActive = true
+        b.addTarget(self, action: action, for: .touchUpInside)
+        return b
+    }
+
+    @objc private func zoomIn() { adjustZoom(1.25) }
+    @objc private func zoomOut() { adjustZoom(0.8) }
+
+    private func adjustZoom(_ factor: CGFloat) {
+        guard let webView = currentWebView else { return }
+        let sv = webView.scrollView
+        let newScale = min(max(sv.zoomScale * factor, sv.minimumZoomScale), sv.maximumZoomScale)
+        guard newScale != sv.zoomScale else { return }
+        sv.setZoomScale(newScale, animated: true)
+        toast("Масштаб: \(Int(round(newScale * 100)))%")
+    }
+
+    /// Подгонка масштаба под ширину экрана: страница верстается под 1280 CSS px,
+    /// а экран показывает её целиком (на iPhone XR ≈ 32%). Вызывается после загрузки.
+    private func applyInitialScale(to webView: WKWebView) {
+        let layoutWidth: CGFloat = 1280
+        let viewWidth = webView.bounds.width
+        guard viewWidth > 0 else { return }
+        let fit = viewWidth / layoutWidth
+        let sv = webView.scrollView
+        sv.minimumZoomScale = max(0.25, fit)
+        sv.maximumZoomScale = 3.0
+        sv.setZoomScale(fit, animated: false)
+        sv.contentOffset = .zero
     }
 
     private func setupNavigationItems() {
@@ -613,6 +673,11 @@ extension MainViewController: WKNavigationDelegate, WKUIDelegate, WKScriptMessag
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         injectHelperScripts(in: webView)
+        // Даём странице отрисоваться с новым viewport, затем подгоняем масштаб
+        // под ширину экрана (iPhone XR и другие).
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            self?.applyInitialScale(to: webView)
+        }
     }
 
     func webView(_ webView: WKWebView,
