@@ -353,6 +353,79 @@
     return 'no-confirm';
   }
 
+  // ---- Подсветка номеров заказов: жёлтым — из списка, зелёным — открытые.
+  // Похожие буквы латиницы и кириллицы приравниваются (A=А, B=В и т.п.).
+  const ORDER_HOMO = {A:'А',B:'В',C:'С',E:'Е',H:'Н',K:'К',M:'М',O:'О',P:'Р',T:'Т',X:'Х',Y:'У'};
+  function orderNormToken(t) {
+    t = String(t || '').toUpperCase().replace(/[ABCEHKMOPTXY]/g, c => ORDER_HOMO[c] || c);
+    if (/^\d+$/.test(t)) t = t.replace(/^0+(?=\d)/, '');
+    return t;
+  }
+  function orderTokensOf(text) {
+    const out = new Set();
+    const m = String(text || '').match(/[0-9A-Za-zА-Яа-яЁё]+/gu) || [];
+    for (const raw of m) {
+      const t = orderNormToken(raw);
+      if (t.length >= 2) out.add(t);
+    }
+    return out;
+  }
+  let orderNumbers = new Set();
+  function orderOpened() {
+    if (!window.__gtinBackgroundLinks) window.__gtinBackgroundLinks = new Set();
+    return window.__gtinBackgroundLinks;
+  }
+  function paintOrderMarks() {
+    const open = orderOpened();
+    if (!orderNumbers.size && !open.size) return;
+    document.querySelectorAll('a[href]').forEach(a => {
+      if (open.has(a.href)) {
+        a.style.backgroundColor = '#90ee90';
+        a.style.outline = '2px solid #228b22';
+        return;
+      }
+      if (!orderNumbers.size) return;
+      const toks = orderTokensOf(a.textContent);
+      for (const t of toks) {
+        if (orderNumbers.has(t)) {
+          a.style.backgroundColor = '#fff59d';
+          a.style.outline = '2px solid #f9a825';
+          break;
+        }
+      }
+    });
+  }
+  function clearYellowMarks() {
+    const open = orderOpened();
+    document.querySelectorAll('a[href]').forEach(a => {
+      if (open.has(a.href)) return;
+      if (a.style.backgroundColor === 'rgb(255, 245, 157)') {
+        a.style.backgroundColor = '';
+        a.style.outline = '';
+      }
+    });
+  }
+  if (!window.__gtinOrdersMarks) {
+    window.__gtinOrdersMarks = {
+      setNumbersFromText(text) { orderNumbers = orderTokensOf(text); paintOrderMarks(); return orderNumbers.size; },
+      setNumbers(list) { orderNumbers = new Set((list || []).map(orderNormToken)); paintOrderMarks(); return orderNumbers.size; },
+      clearNumbers() { orderNumbers = new Set(); clearYellowMarks(); },
+      count() { return orderNumbers.size; },
+      paint: paintOrderMarks,
+      clearYellow: clearYellowMarks,
+      tokensOf: orderTokensOf,
+      normToken: orderNormToken
+    };
+    // Страница — SPA: документы подгружаются без перезагрузки, поэтому
+    // подсветку обновляем по изменениям DOM (с дебаунсом).
+    let orderScheduled = false;
+    new MutationObserver(() => {
+      if (orderScheduled) return;
+      orderScheduled = true;
+      setTimeout(() => { orderScheduled = false; paintOrderMarks(); }, 400);
+    }).observe(document.documentElement, {childList: true, subtree: true});
+  }
+
   window.gtinAndroidFill = fillAll;
   window.gtinAndroidSendDiadoc = sendDiadoc;
   log('Android page bridge loaded');

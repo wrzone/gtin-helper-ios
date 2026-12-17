@@ -8,6 +8,7 @@ class MainViewController: UIViewController {
 
     static let baseKey = "gtin_base"
     static let settingsKey = "dev_settings"
+    static let orderNumbersKey = "order_numbers_raw"
     static let defaultStartURL = "https://mk.kontur.ru/"
 
     private let defaults = UserDefaults.standard
@@ -103,6 +104,7 @@ class MainViewController: UIViewController {
             UIAction(title: "Обновить") { [weak self] _ in self?.currentWebView?.reload() },
             UIAction(title: "Автозаполнение фоновых") { [weak self] _ in self?.runAutoFillBackground() },
             UIAction(title: "Отправить все в Диадок") { [weak self] _ in self?.runSendDiadocBackground() },
+            UIAction(title: "Номера заказов") { [weak self] _ in self?.promptOrderNumbers() },
             UIAction(title: "Импорт базы") { [weak self] _ in self?.promptImportBase() },
             UIAction(title: "Поделиться базой") { [weak self] _ in self?.shareBase() },
             UIAction(title: "Дев. настройки") { [weak self] _ in self?.openSettings() },
@@ -110,7 +112,12 @@ class MainViewController: UIViewController {
         ])
         let menuButton = UIBarButtonItem(image: UIImage(systemName: "ellipsis.circle"),
                                          menu: menu)
-        navigationItem.rightBarButtonItem = menuButton
+        // Назад/вперёд по истории страницы: на iPhone системной кнопки нет.
+        let backButton = UIBarButtonItem(image: UIImage(systemName: "arrow.left"), style: .plain,
+                                         target: self, action: #selector(navBack))
+        let forwardButton = UIBarButtonItem(image: UIImage(systemName: "arrow.right"), style: .plain,
+                                            target: self, action: #selector(navForward))
+        navigationItem.rightBarButtonItems = [menuButton, forwardButton, backButton]
 
         counterButton = UIButton(type: .system)
         counterButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .medium)
@@ -183,6 +190,53 @@ class MainViewController: UIViewController {
         if currentIndex >= tabs.count { currentIndex = tabs.count - 1 }
         if index < currentIndex { currentIndex -= 1 }
         switchToTab(currentIndex)
+    }
+
+    @objc private func navBack() {
+        guard let wv = currentWebView else { return }
+        if wv.canGoBack { wv.goBack() } else { toast("Некуда возвращаться") }
+    }
+
+    @objc private func navForward() {
+        guard let wv = currentWebView else { return }
+        if wv.canGoForward { wv.goForward() } else { toast("Вперёд истории нет") }
+    }
+
+    // ---- Номера заказов: жёлтая подсветка ссылок на странице маркировки ----
+    // Текст сообщения хранится в UserDefaults; подсветку выполняет модуль
+    // window.__gtinOrdersMarks внутри страницы (android_page_bridge.js).
+    @objc private func promptOrderNumbers() {
+        let alert = UIAlertController(title: "Номера заказов",
+                                      message: "Вставьте сообщение с номерами заказов как есть, без редактирования.",
+                                      preferredStyle: .alert)
+        alert.addTextField { tf in
+            tf.placeholder = "Сообщение с номерами заказов"
+            tf.text = self.defaults.string(forKey: MainViewController.orderNumbersKey)
+        }
+        alert.addAction(UIAlertAction(title: "Подсветить", style: .default) { [weak self] _ in
+            guard let self else { return }
+            let raw = alert.textFields?.first?.text ?? ""
+            self.defaults.set(raw, forKey: MainViewController.orderNumbersKey)
+            guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                self.toast("В сообщении не найдено номеров")
+                return
+            }
+            self.evaluateInAllTabs(
+                "if(window.__gtinOrdersMarks)window.__gtinOrdersMarks.setNumbersFromText(\(self.quoteJS(raw)));")
+            self.toast("Подсветка номеров обновлена")
+        })
+        alert.addAction(UIAlertAction(title: "Очистить", style: .destructive) { [weak self] _ in
+            guard let self else { return }
+            self.defaults.removeObject(forKey: MainViewController.orderNumbersKey)
+            self.evaluateInAllTabs("if(window.__gtinOrdersMarks)window.__gtinOrdersMarks.clearNumbers();")
+            self.toast("Подсветка номеров снята")
+        })
+        alert.addAction(UIAlertAction(title: "Отмена", style: .cancel))
+        present(alert, animated: true)
+    }
+
+    private func evaluateInAllTabs(_ js: String) {
+        for tab in tabs { tab.evaluateJavaScript(js) }
     }
 
     @objc private func prevTab() {
@@ -461,6 +515,11 @@ class MainViewController: UIViewController {
         webView.evaluateJavaScript(viewportJS)
         webView.evaluateJavaScript(
             "if (window.__gtinApplyBackgroundMarks) window.__gtinApplyBackgroundMarks();")
+        // Повторная жёлтая подсветка номеров заказов: список переживает перезагрузку.
+        if let raw = defaults.string(forKey: MainViewController.orderNumbersKey), !raw.isEmpty {
+            webView.evaluateJavaScript(
+                "if (window.__gtinOrdersMarks) window.__gtinOrdersMarks.setNumbersFromText(\(quoteJS(raw)));")
+        }
     }
 
     private func injectBundleScript(_ name: String, in webView: WKWebView) {
@@ -612,8 +671,10 @@ class MainViewController: UIViewController {
     }
 
     private func clearHelperMarks() {
+        defaults.removeObject(forKey: MainViewController.orderNumbersKey)
         for tab in tabs {
             tab.evaluateJavaScript(
+                "if (window.__gtinOrdersMarks) window.__gtinOrdersMarks.clearNumbers();" +
                 "if (window.__gtinClearBackgroundMarks) window.__gtinClearBackgroundMarks();")
         }
         toast("Пометки помощника очищены")
