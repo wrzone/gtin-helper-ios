@@ -147,11 +147,59 @@
     return false;
   }
 
+  // Автовыбор «По объемно-сортовому учету» и «Далее» на экране выбора способа
+  // наполнения (как в браузерном расширении). Если экрана выбора нет —
+  // завершается сразу с false.
+  async function pickVolumeSort(settings) {
+    const waitMs = parseInt(settings.pickerWaitMs, 10) || 6000;
+    const pollMs = parseInt(settings.pickerPollMs, 10) || 400;
+    const cardDelayMs = parseInt(settings.pickerCardDelayMs, 10) || 2000;
+    const nextDelayMs = parseInt(settings.pickerNextDelayMs, 10) || 1500;
+    const pickers = () => Array.from(document.querySelectorAll('[data-test-id^="enrichmentSourcePicker_"]')).filter(visible);
+    const nextButton = () => Array.from(document.querySelectorAll('button')).filter(visible)
+      .find(b => /^\s*Далее\s*$/i.test(b.textContent) && !b.disabled &&
+        b.getAttribute('aria-disabled') !== 'true');
+    const deadline = Date.now() + waitMs;
+    let clickedAt = 0;
+    while (Date.now() < deadline) {
+      const cards = pickers();
+      if (!cards.length) return false;
+      if (!clickedAt) {
+        const card = cards.find(el => /объемно-сортов/i.test(el.textContent));
+        if (!card) return false;
+        card.click();
+        clickedAt = Date.now();
+        log('Выбран способ «По объемно-сортовому учету»');
+      }
+      const next = nextButton();
+      if (Date.now() - clickedAt >= cardDelayMs && next) {
+        next.click();
+        log('Нажато «Далее» после выбора способа');
+        await sleep(nextDelayMs);
+        return true;
+      }
+      await sleep(pollMs);
+    }
+    return false;
+  }
+
   async function fillAll() {
     const settings = getSettings();
     const base = getBase();
     log('settings: ' + JSON.stringify(settings));
     log('base entries: ' + Object.keys(base).length);
+
+    // Если открыт экран выбора способа наполнения — выбираем объемно-сортовой
+    // и жмём «Далее», затем продолжаем обычное заполнение.
+    try {
+      const picked = await pickVolumeSort(settings);
+      if (picked) {
+        log('Способ наполнения выбран автоматически');
+        await sleep(1000);
+      }
+    } catch (e) {
+      log('pickVolumeSort error (продолжаю): ' + e.message);
+    }
 
     const rowSelector = settings.rowSelector || 'button[data-test-id^="documentPosition_"]';
     const rows = queryAll(rowSelector);
@@ -259,6 +307,53 @@
     return {ok: true, filled, skipped, errors};
   }
 
+  // ---- Отправка в Диадок (как в браузерном расширении) ----
+  // «Далее» → пауза → «Отправить в Диадок» → подтверждение «Заменить и
+  // продолжить», если предупреждение появится.
+  function clickTestButton(testId, fallbackId) {
+    const wrap = document.querySelector('[data-test-id="' + testId + '"]');
+    const btn = (wrap && wrap.querySelector('button')) ||
+      (fallbackId ? document.getElementById(fallbackId) : null);
+    if (!btn || !btn.isConnected) return false;
+    if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return false;
+    btn.click();
+    return true;
+  }
+
+  async function sendDiadoc(settings) {
+    settings = settings || getSettings();
+    const nextDelayMs = parseInt(settings.diadocNextDelayMs, 10) || 2000;
+    const confirmWaitMs = parseInt(settings.diadocConfirmWaitMs, 10) || 4000;
+    const confirmPollMs = parseInt(settings.diadocConfirmPollMs, 10) || 250;
+    if (!clickTestButton('next', 'goToNextStepButton')) {
+      toast('Диадок: кнопка «Далее» не найдена или недоступна');
+      return 'no-next';
+    }
+    log('Диадок: нажато «Далее»');
+    await sleep(nextDelayMs); // автоматическое обновление страницы после «Далее»
+    if (!clickTestButton('createDraftUpdDiadoc', 'sendToDiadocButton')) {
+      toast('Диадок: кнопка «Отправить в Диадок» не найдена или недоступна');
+      return 'no-send';
+    }
+    log('Диадок: нажато «Отправить в Диадок»');
+    const deadline = Date.now() + confirmWaitMs;
+    while (Date.now() < deadline) {
+      const btn = Array.from(document.querySelectorAll('button')).find(b =>
+        visible(b) && !b.disabled &&
+        /^\s*Заменить\s+и\s+продолжить\s*$/i.test(b.textContent.replace(/[\s\u00a0\u2002\u202f]+/gu, ' ')));
+      if (btn) {
+        btn.click();
+        log('Диадок: предупреждение «Заменить и продолжить» подтверждено');
+        toast('Диадок: отправлено (предупреждение подтверждено)');
+        return 'confirmed';
+      }
+      await sleep(confirmPollMs);
+    }
+    toast('Диадок: отправка нажата; предупреждение не появилось — проверьте вручную');
+    return 'no-confirm';
+  }
+
   window.gtinAndroidFill = fillAll;
+  window.gtinAndroidSendDiadoc = sendDiadoc;
   log('Android page bridge loaded');
 })();

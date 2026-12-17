@@ -102,6 +102,7 @@ class MainViewController: UIViewController {
         let menu = UIMenu(children: [
             UIAction(title: "Обновить") { [weak self] _ in self?.currentWebView?.reload() },
             UIAction(title: "Автозаполнение фоновых") { [weak self] _ in self?.runAutoFillBackground() },
+            UIAction(title: "Отправить все в Диадок") { [weak self] _ in self?.runSendDiadocBackground() },
             UIAction(title: "Импорт базы") { [weak self] _ in self?.promptImportBase() },
             UIAction(title: "Поделиться базой") { [weak self] _ in self?.shareBase() },
             UIAction(title: "Дев. настройки") { [weak self] _ in self?.openSettings() },
@@ -261,6 +262,49 @@ class MainViewController: UIViewController {
             self?.runFill()
             DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
                 self?.autoFillStep(targets, step: step + 1)
+            }
+        }
+    }
+
+    // MARK: - Отправка в Диадок по фоновым вкладкам
+
+    private var diadocRunning = false
+
+    /// Как в браузерном расширении после массового заполнения: на каждой
+    /// фоновой вкладке внутри страницы выполняется «Далее» → «Отправить в
+    /// Диадок» → подтверждение «Заменить и продолжить» (window.gtinAndroidSendDiadoc).
+    private func runSendDiadocBackground() {
+        guard tabs.count > 1, !diadocRunning else {
+            if tabs.count <= 1 { toast("Нет фоновых вкладок") }
+            return
+        }
+        let alert = UIAlertController(
+            title: "Отправить в Диадок",
+            message: "Будет обработано фоновых вкладок: \(tabs.count - 1). На каждой нажимается «Далее», затем «Отправить в Диадок» и подтверждается предупреждение «Заменить и продолжить», если оно появится.",
+            preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Отправить", style: .default) { [weak self] _ in
+            guard let self else { return }
+            self.diadocRunning = true
+            let targets = self.tabs.indices.filter { $0 != self.currentIndex }
+            self.diadocStep(Array(targets), step: 0)
+        })
+        alert.addAction(UIAlertAction(title: "Отмена", style: .cancel))
+        present(alert, animated: true)
+    }
+
+    private func diadocStep(_ targets: [Int], step: Int) {
+        guard step < targets.count else {
+            diadocRunning = false
+            toast("Отправка в Диадок завершена")
+            return
+        }
+        switchToTab(targets[step])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            self?.currentWebView?.evaluateJavaScript(
+                "if (window.gtinAndroidSendDiadoc) { window.gtinAndroidSendDiadoc(); } else { console.log('gtinAndroidSendDiadoc not found'); }")
+            // «Далее» 2с + ожидание предупреждения 4с + запас
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) {
+                self?.diadocStep(targets, step: step + 1)
             }
         }
     }
